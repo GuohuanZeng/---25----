@@ -1,0 +1,587 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split, GridSearchCV, cross_val_score
+from sklearn.preprocessing import StandardScaler, OneHotEncoder, MinMaxScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, VotingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.metrics import precision_recall_curve, auc, recall_score, precision_score, classification_report, \
+    confusion_matrix
+from sklearn.feature_selection import SelectFromModel, VarianceThreshold
+from imblearn.over_sampling import SMOTE
+from imblearn.under_sampling import RandomUnderSampler
+from imblearn.pipeline import Pipeline as ImbPipeline
+import xgboost as xgb
+import lightgbm as lgb
+import warnings
+from scipy.stats import ks_2samp, entropy
+from tensorflow.keras.models import Model
+from tensorflow.keras.layers import Input, Dense, Lambda, Layer
+from tensorflow.keras import backend as K
+from tensorflow.keras.losses import mse
+
+warnings.filterwarnings('ignore')
+plt.style.use('ggplot')
+plt.rcParams['font.sans-serif'] = ['SimHei']  # 解决中文显示问题
+plt.rcParams['axes.unicode_minus'] = False  # 解决负号显示问题
+
+# 1.数据加载与初步探索（代码不变）
+train_df = pd.read_excel(r'C:\Users\Lenovo\Desktop\初赛选手数据\训练数据集.xlsx', sheet_name='Sheet1')
+test_df = pd.read_excel(r'C:\Users\Lenovo\Desktop\初赛选手数据\测试集.xlsx', sheet_name='Sheet1')
+
+print("训练集形状:", train_df.shape)
+print("测试集形状:", test_df.shape)
+print("\n训练集前5行:")
+print(train_df.head())
+print("\n训练集目标变量分布:")
+print(train_df['target'].value_counts(normalize=True))
+
+print("\n训练集缺失值情况:")
+print(train_df.isnull().sum())
+print("\n测试集缺失值情况:")
+print(test_df.isnull().sum())
+
+print("\n训练集数据类型:")
+print(train_df.dtypes)
+
+# 2.数据预处理（代码不变）
+X_train = train_df.drop('target', axis=1)
+y_train = train_df['target']
+X_test = test_df.copy()
+
+id_cols = [col for col in X_train.columns if 'id' in col.lower()]
+numeric_features = X_train.select_dtypes(include=['int64', 'float64']).columns.tolist()
+numeric_features = [col for col in numeric_features if col not in id_cols]
+categorical_features = X_train.select_dtypes(include=['object', 'category']).columns.tolist()
+categorical_features = [col for col in categorical_features if col not in id_cols]
+
+print("数值型特征:", numeric_features)
+print("类别型特征:", categorical_features)
+
+
+def handle_outliers(df, columns, method='iqr', z_threshold=3, train_stats=None):
+    df_clean = df.copy()
+    if train_stats is None:
+        stats = {}
+        for col in columns:
+            if method == 'iqr':
+                Q1 = df_clean[col].quantile(0.25)
+                Q3 = df_clean[col].quantile(0.75)
+                IQR = Q3 - Q1
+                lower_bound = Q1 - 1.5 * IQR
+                upper_bound = Q3 + 1.5 * IQR
+                stats[col] = (lower_bound, upper_bound)
+                df_clean[col] = df_clean[col].clip(lower_bound, upper_bound)
+            elif method == 'zscore':
+                mean = df_clean[col].mean()
+                std = df_clean[col].std()
+                median = df_clean[col].median()
+                stats[col] = (mean, std, median)
+                z_scores = np.abs((df_clean[col] - mean) / std)
+                df_clean[col] = np.where(z_scores > z_threshold, median, df_clean[col])
+        return df_clean, stats
+    else:
+        for col in columns:
+            if method == 'iqr':
+                lower_bound, upper_bound = train_stats[col]
+                df_clean[col] = df_clean[col].clip(lower_bound, upper_bound)
+            elif method == 'zscore':
+                mean, std, median = train_stats[col]
+                z_scores = np.abs((df_clean[col] - mean) / std)
+                df_clean[col] = np.where(z_scores > z_threshold, median, df_clean[col])
+        return df_clean
+
+
+X_train_clean, outlier_stats = handle_outliers(X_train, numeric_features, method='iqr')
+X_test_clean = handle_outliers(X_test, numeric_features, method='iqr', train_stats=outlier_stats)
+
+
+# 3.特征工程（核心修复VAE部分）
+class VAEFeatureGenerator:
+    """变分自编码器用于生成潜在特征（修复损失计算问题）"""
+
+    def __init__(self, latent_dim=5, epochs=50, batch_size=32):
+        self.latent_dim = latent_dim
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.encoder = None
+        self.decoder = None
+        self.model = None
+        self.scaler = MinMaxScaler()  # VAE对数据范围敏感，使用0-1缩放
+
+    # 定义采样层
+    def sampling(self, args):
+        z_mean, z_log_var = args
+        epsilon = K.random_normal(shape=K.shape(z_mean))
+        return z_mean + K.exp(0.5 * z_log_var) * epsilon
+
+    # 定义KL损失层（计算并添加KL损失）
+    class KLLossLayer(Layer):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+
+        def call(self, inputs):
+            z_mean, z_log_var = inputs
+            # 计算KL损失并添加到模型
+            kl_loss = -0.5 * K.sum(1 + z_log_var - K.square(z_mean) - K.exp(z_log_var), axis=-1)
+            self.add_loss(K.mean(kl_loss))
+            return z_mean  # 不改变输入，仅传递
+
+    # 定义重构损失层（计算并添加重构损失）
+    class ReconstructionLossLayer(Layer):
+        def __init__(self, input_dim, **kwargs):
+            self.input_dim = input_dim  # 输入特征维度
+            super().__init__(**kwargs)
+
+        def call(self, inputs):
+            input_layer, output = inputs  # 输入原始数据和重构数据
+            # 计算重构损失并添加到模型
+            reconstruction_loss = mse(input_layer, output)  # 均方误差
+            reconstruction_loss *= self.input_dim  # 乘以特征维度（缩放损失）
+            self.add_loss(K.mean(reconstruction_loss))
+            return output  # 返回重构结果，不改变数据
+
+    def build_model(self, input_dim):
+        # 编码器
+        input_layer = Input(shape=(input_dim,), name='encoder_input')
+        x = Dense(64, activation='relu')(input_layer)
+        x = Dense(32, activation='relu')(x)
+        z_mean = Dense(self.latent_dim, name='z_mean')(x)
+        z_log_var = Dense(self.latent_dim, name='z_log_var')(x)
+
+        # 使用KL损失层添加KL损失
+        z_mean_with_loss = self.KLLossLayer()([z_mean, z_log_var])
+        z = Lambda(self.sampling, output_shape=(self.latent_dim,), name='z')([z_mean, z_log_var])
+        self.encoder = Model(input_layer, [z_mean, z_log_var, z], name='encoder')
+
+        # 解码器
+        latent_input = Input(shape=(self.latent_dim,), name='z_sampling')
+        x = Dense(32, activation='relu')(latent_input)
+        x = Dense(64, activation='relu')(x)
+        output_layer = Dense(input_dim, activation='sigmoid')(x)
+        self.decoder = Model(latent_input, output_layer, name='decoder')
+
+        # 完整VAE模型（通过重构损失层添加重构损失）
+        z = self.encoder(input_layer)[2]  # 获取采样的潜在变量
+        reconstruction_output = self.decoder(z)  # 解码器输出重构结果
+        # 通过自定义层添加重构损失（确保张量操作在层内）
+        final_output = self.ReconstructionLossLayer(input_dim)([input_layer, reconstruction_output])
+        self.model = Model(input_layer, final_output, name='vae')
+
+        # 编译模型（无需额外损失，所有损失已通过层添加）
+        self.model.compile(optimizer='adam')
+
+    def fit(self, X):
+        X_scaled = self.scaler.fit_transform(X)
+        self.build_model(X_scaled.shape[1])
+        self.model.fit(X_scaled, epochs=self.epochs, batch_size=self.batch_size, verbose=0)
+        return self
+
+    def transform(self, X):
+        X_scaled = self.scaler.transform(X)
+        z_mean, _, _ = self.encoder.predict(X_scaled, verbose=0)  # 取均值作为稳定特征
+        return z_mean
+
+    def fit_transform(self, X):
+        self.fit(X)
+        return self.transform(X)
+
+
+def create_business_features(df):
+    """业务特征工程（代码不变）"""
+    df_new = df.copy()
+
+    if 'amount' in df.columns and 'income' in df.columns:
+        df_new['loan_burden_ratio'] = df_new['amount'] / (df_new['income'] + 1)
+
+    if 'overdue_times' in df.columns and 'loan_history' in df.columns:
+        df_new['overdue_risk_index'] = df_new['overdue_times'] / (df_new['loan_history'] + 1)
+
+    if 'amount' in df.columns and 'length' in df.columns and 'income' in df.columns:
+        df_new['monthly_payment_pressure'] = df_new['amount'] / (df_new['length'] * df_new['income'] + 1)
+
+    if 'loan_history' in df.columns and 'recent_account_months' in df.columns:
+        df_new['credit_history_depth'] = df_new['loan_history'] / (df_new['recent_account_months'] + 1)
+
+    if 'amount' in df.columns and 'credict_limit' in df.columns:
+        df_new['credit_limit_usage'] = df_new['amount'] / (df_new['credict_limit'] + 1)
+
+    if 'income' in df.columns and 'total_balance' in df.columns and 'amount' in df.columns:
+        df_new['income_debt_ratio'] = df_new['income'] / (df_new['total_balance'] + df_new['amount'] + 1)
+
+    return df_new
+
+
+def enhance_features_with_vae(X_train, X_test, numeric_cols, latent_dim=5):
+    """结合VAE生成新特征（代码不变）"""
+    train_num = X_train[numeric_cols].copy()
+    test_num = X_test[numeric_cols].copy()
+
+    imputer = SimpleImputer(strategy='median')
+    train_num_imputed = imputer.fit_transform(train_num)
+    test_num_imputed = imputer.transform(test_num)
+
+    vae = VAEFeatureGenerator(latent_dim=latent_dim, epochs=50, batch_size=32)
+    train_vae_features = vae.fit_transform(train_num_imputed)
+    test_vae_features = vae.transform(test_num_imputed)
+
+    vae_feature_names = [f'vae_feature_{i + 1}' for i in range(latent_dim)]
+    train_vae_df = pd.DataFrame(train_vae_features, columns=vae_feature_names, index=X_train.index)
+    test_vae_df = pd.DataFrame(test_vae_features, columns=vae_feature_names, index=X_test.index)
+
+    X_train_enhanced = pd.concat([X_train, train_vae_df], axis=1)
+    X_test_enhanced = pd.concat([X_test, test_vae_df], axis=1)
+
+    return X_train_enhanced, X_test_enhanced, vae_feature_names
+
+
+# 执行特征增强（代码不变）
+X_train_business = create_business_features(X_train_clean)
+X_test_business = create_business_features(X_test_clean)
+
+updated_numeric_features = X_train_business.select_dtypes(include=['int64', 'float64']).columns.tolist()
+updated_numeric_features = [col for col in updated_numeric_features if col not in id_cols]
+
+X_train_enhanced, X_test_enhanced, vae_features = enhance_features_with_vae(
+    X_train_business, X_test_business, updated_numeric_features, latent_dim=5
+)
+
+new_numeric_features = X_train_enhanced.select_dtypes(include=['int64', 'float64']).columns.tolist()
+new_numeric_features = [col for col in new_numeric_features if col not in id_cols]
+new_categorical_features = X_train_enhanced.select_dtypes(include=['object', 'category']).columns.tolist()
+new_categorical_features = [col for col in new_categorical_features if col not in id_cols]
+
+print("增强后的数值型特征（含VAE特征）:", new_numeric_features)
+print("增强后的类别型特征:", new_categorical_features)
+
+# 预处理管道（代码不变）
+numeric_transformer_new = Pipeline(steps=[
+    ('imputer', SimpleImputer(strategy='median')),
+    ('scaler', StandardScaler())
+])
+
+categorical_transformer_new = Pipeline(steps=[
+    ('imputer', SimpleImputer(strategy='most_frequent')),
+    ('onehot', OneHotEncoder(handle_unknown='ignore', sparse_output=False))
+])
+
+preprocessor_new = ColumnTransformer(
+    transformers=[
+        ('num', numeric_transformer_new, new_numeric_features),
+        ('cat', categorical_transformer_new, new_categorical_features)
+    ])
+
+X_train_preprocessed_new = preprocessor_new.fit_transform(X_train_enhanced)
+X_test_preprocessed_new = preprocessor_new.transform(X_test_enhanced)
+
+new_num_feature_names = new_numeric_features
+new_cat_feature_names = list(
+    preprocessor_new.named_transformers_['cat']['onehot'].get_feature_names_out(new_categorical_features))
+all_feature_names_new = new_num_feature_names + new_cat_feature_names
+
+print("特征增强后总特征数量:", len(all_feature_names_new))
+
+
+# 4.增强版特征筛选（代码不变）
+def calculate_distribution_distance(train_feat, test_feat, feature_type='numeric'):
+    if feature_type == 'numeric':
+        stat, _ = ks_2samp(train_feat, test_feat)
+        return stat
+    else:
+        train_counts = pd.Series(train_feat).value_counts(normalize=True)
+        test_counts = pd.Series(test_feat).value_counts(normalize=True)
+        all_cats = np.union1d(train_counts.index, test_counts.index)
+        train_probs = np.array([train_counts.get(cat, 0.0001) for cat in all_cats])
+        test_probs = np.array([test_counts.get(cat, 0.0001) for cat in all_cats])
+        mean_probs = (train_probs + test_probs) / 2
+        js = 0.5 * entropy(train_probs, mean_probs) + 0.5 * entropy(test_probs, mean_probs)
+        return js
+
+
+def advanced_feature_selection(X_train, X_test, feature_names, y_train,
+                               core_business_features, corr_threshold=0.8,
+                               var_threshold=0.01, dist_threshold=0.15):
+    train_df = pd.DataFrame(X_train, columns=feature_names)
+    test_df = pd.DataFrame(X_test, columns=feature_names)
+
+    dist_scores = {}
+    for feat in feature_names:
+        is_numeric = feat in new_num_feature_names
+        dist = calculate_distribution_distance(
+            train_df[feat], test_df[feat],
+            'numeric' if is_numeric else 'categorical'
+        )
+        dist_scores[feat] = dist
+
+    var_selector = VarianceThreshold(threshold=var_threshold)
+    X_var = var_selector.fit_transform(train_df)
+    selected_vars = train_df.columns[var_selector.get_support()].tolist()
+    train_df = train_df[selected_vars]
+    test_df = test_df[selected_vars]
+    print(f"低方差筛选后保留 {len(selected_vars)} 个特征")
+
+    corr_matrix = train_df.corr().abs()
+    upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+    to_drop = []
+    for col in upper.columns:
+        if col in to_drop:
+            continue
+        correlated_cols = [c for c in upper.index if upper.loc[c, col] > corr_threshold and c not in to_drop]
+        if correlated_cols:
+            all_candidates = [col] + correlated_cols
+            dists = {c: dist_scores[c] for c in all_candidates}
+            best_candidate = min(dists, key=dists.get)
+            to_drop.extend([c for c in all_candidates if c != best_candidate])
+    train_df = train_df.drop(to_drop, axis=1)
+    test_df = test_df.drop(to_drop, axis=1)
+    print(f"高相关性筛选后保留 {train_df.shape[1]} 个特征")
+
+    rf = RandomForestClassifier(n_estimators=100, random_state=42)
+    rf.fit(train_df, y_train)
+    rf_importance = pd.Series(rf.feature_importances_, index=train_df.columns, name='rf')
+
+    gbt = GradientBoostingClassifier(n_estimators=100, random_state=42)
+    gbt.fit(train_df, y_train)
+    gbt_importance = pd.Series(gbt.feature_importances_, index=train_df.columns, name='gbt')
+
+    xgb_model = xgb.XGBClassifier(n_estimators=100, random_state=42, use_label_encoder=False, eval_metric='logloss')
+    xgb_model.fit(train_df, y_train)
+    xgb_importance = pd.Series(xgb_model.feature_importances_, index=train_df.columns, name='xgb')
+
+    lgb_model = lgb.LGBMClassifier(n_estimators=100, random_state=42)
+    lgb_model.fit(train_df, y_train)
+    lgb_importance = pd.Series(lgb_model.feature_importances_, index=train_df.columns, name='lgb')
+
+    importance_df = pd.concat([rf_importance, gbt_importance, xgb_importance, lgb_importance], axis=1)
+    importance_df['mean_importance'] = importance_df.mean(axis=1)
+    importance_df = importance_df.sort_values('mean_importance', ascending=False)
+
+    importance_df['dist_score'] = [dist_scores[feat] for feat in importance_df.index]
+    print("\n特征重要性与分布差异（前20）:")
+    print(importance_df[['mean_importance', 'dist_score']].head(20))
+
+    importance_threshold = importance_df['mean_importance'].quantile(0.25)
+    print(f"动态重要性基础阈值: {importance_threshold:.4f}")
+
+    selected_features = []
+    for feat in importance_df.index:
+        is_core = feat in core_business_features
+        importance = importance_df.loc[feat, 'mean_importance']
+        dist = importance_df.loc[feat, 'dist_score']
+
+        if is_core:
+            if importance > importance_threshold * 0.5:
+                selected_features.append(feat)
+        else:
+            if importance > importance_threshold and dist < dist_threshold:
+                selected_features.append(feat)
+
+    train_df = train_df[selected_features]
+    test_df = test_df[selected_features]
+    print(f"综合筛选后保留 {len(selected_features)} 个特征")
+    print(f"保留的核心业务特征: {[f for f in selected_features if f in core_business_features]}")
+
+    return train_df.values, test_df.values, selected_features
+
+
+core_business_features = [
+    'loan_burden_ratio',
+    'overdue_risk_index',
+    'income_debt_ratio'
+]
+
+X_train_filtered, X_test_filtered, filtered_feature_names = advanced_feature_selection(
+    X_train_preprocessed_new,
+    X_test_preprocessed_new,
+    all_feature_names_new,
+    y_train,
+    core_business_features=core_business_features,
+    corr_threshold=0.8,
+    var_threshold=0.01,
+    dist_threshold=0.15
+)
+
+print("最终筛选后特征数量:", len(filtered_feature_names))
+
+# 5.类别不平衡处理（代码不变）
+print("\n处理前类别分布:", np.bincount(y_train) / len(y_train))
+count_0, count_1 = np.bincount(y_train)
+imbalance_ratio = count_0 / count_1
+print(f"类别不平衡比例 (0:1): {imbalance_ratio:.2f}:1")
+
+
+def get_sampling_strategy(y, max_ratio=5):
+    count_0, count_1 = np.bincount(y)
+    new_majority = min(count_0, count_1 * max_ratio)
+    return {0: new_majority, 1: count_1}
+
+
+sampling_strategy = get_sampling_strategy(y_train, max_ratio=5)
+print(f"修正后的采样策略: {sampling_strategy}")
+
+resampling = RandomUnderSampler(sampling_strategy=sampling_strategy, random_state=42)
+X_train_full_resampled, y_train_full_resampled = resampling.fit_resample(X_train_filtered, y_train)
+
+new_count_0, new_count_1 = np.bincount(y_train_full_resampled)
+new_ratio = new_count_0 / new_count_1
+print(f"处理后类别分布: {new_count_0}:{new_count_1} (比例 {new_ratio:.2f}:1)")
+
+plt.figure(figsize=(10, 4))
+plt.subplot(1, 2, 1)
+sns.countplot(x=y_train)
+plt.title('原始类别分布')
+plt.subplot(1, 2, 2)
+sns.countplot(x=y_train_full_resampled)
+plt.title('重采样后类别分布')
+plt.tight_layout()
+plt.show()
+
+# 6.模型选择与训练（代码不变）
+print("\n===== 模型选择与训练 =====")
+base_models = {
+    'Logistic Regression': LogisticRegression(
+        class_weight='balanced',
+        max_iter=1000,
+        C=0.1,
+        random_state=42
+    ),
+    'Decision Tree': DecisionTreeClassifier(
+        class_weight='balanced',
+        max_depth=8,
+        min_samples_leaf=5,
+        random_state=42
+    ),
+    'Random Forest': RandomForestClassifier(
+        class_weight='balanced',
+        n_estimators=100,
+        max_depth=15,
+        min_samples_leaf=5,
+        random_state=42
+    ),
+    'Gradient Boosting': GradientBoostingClassifier(
+        n_estimators=100,
+        max_depth=5,
+        learning_rate=0.1,
+        random_state=42
+    )
+}
+
+
+def evaluate_model_cv(model, X, y, model_name):
+    cv_scores = cross_val_score(model, X, y, cv=5, scoring='average_precision')
+    print(f"{model_name} 交叉验证PR-AUC: {cv_scores.mean():.4f} (±{cv_scores.std():.4f})")
+    return cv_scores.mean()
+
+
+cv_results = {}
+for name, model in base_models.items():
+    cv_results[name] = evaluate_model_cv(model, X_train_full_resampled, y_train_full_resampled, name)
+
+sorted_models = sorted(cv_results.items(), key=lambda x: x[1], reverse=True)
+top_models = [name for name, _ in sorted_models[:3]]
+print(f"\n选择表现较好的模型进行优化: {top_models}")
+
+# 7.模型优化（调参）（代码不变）
+print("\n===== 模型优化（调参） =====")
+tuned_models = {}
+
+if 'Logistic Regression' in top_models:
+    print("\n逻辑回归调参中...")
+    lr = LogisticRegression(class_weight='balanced', max_iter=1000, random_state=42)
+    param_grid_lr = {
+        'C': [0.01, 0.1, 1],
+        'penalty': ['l1', 'l2'],
+        'solver': ['liblinear']
+    }
+    grid_search_lr = GridSearchCV(estimator=lr, param_grid=param_grid_lr,
+                                  cv=5, scoring='average_precision',
+                                  n_jobs=-1, verbose=1)
+    grid_search_lr.fit(X_train_full_resampled, y_train_full_resampled)
+    print("逻辑回归最佳参数:", grid_search_lr.best_params_)
+    tuned_models['Logistic Regression (Tuned)'] = grid_search_lr.best_estimator_
+
+if 'Decision Tree' in top_models:
+    print("\n决策树调参中...")
+    dt = DecisionTreeClassifier(class_weight='balanced', random_state=42)
+    param_grid_dt = {
+        'max_depth': [5, 8, 10],
+        'min_samples_split': [10, 20, 30],
+        'min_samples_leaf': [5, 10],
+        'max_features': ['sqrt']
+    }
+    grid_search_dt = GridSearchCV(estimator=dt, param_grid=param_grid_dt,
+                                  cv=5, scoring='average_precision',
+                                  n_jobs=-1, verbose=1)
+    grid_search_dt.fit(X_train_full_resampled, y_train_full_resampled)
+    print("决策树最佳参数:", grid_search_dt.best_params_)
+    tuned_models['Decision Tree (Tuned)'] = grid_search_dt.best_estimator_
+
+if 'Random Forest' in top_models:
+    print("\n随机森林调参中...")
+    rf = RandomForestClassifier(class_weight='balanced', random_state=42)
+    param_grid_rf = {
+        'n_estimators': [50, 100],
+        'max_depth': [10, 15, 20],
+        'min_samples_split': [10, 20],
+        'min_samples_leaf': [5, 10]
+    }
+    grid_search_rf = GridSearchCV(estimator=rf, param_grid=param_grid_rf,
+                                  cv=5, scoring='average_precision',
+                                  n_jobs=-1, verbose=1)
+    grid_search_rf.fit(X_train_full_resampled, y_train_full_resampled)
+    print("随机森林最佳参数:", grid_search_rf.best_params_)
+    tuned_models['Random Forest (Tuned)'] = grid_search_rf.best_estimator_
+
+if 'Gradient Boosting' in top_models:
+    print("\n梯度提升树调参中...")
+    gbt = GradientBoostingClassifier(random_state=42)
+    param_grid_gbt = {
+        'n_estimators': [50, 100],
+        'learning_rate': [0.05, 0.1],
+        'max_depth': [3, 5],
+        'min_samples_split': [10, 20]
+    }
+    grid_search_gbt = GridSearchCV(estimator=gbt, param_grid=param_grid_gbt,
+                                   cv=5, scoring='average_precision',
+                                   n_jobs=-1, verbose=1)
+    grid_search_gbt.fit(X_train_full_resampled, y_train_full_resampled)
+    print("梯度提升树最佳参数:", grid_search_gbt.best_params_)
+    tuned_models['Gradient Boosting (Tuned)'] = grid_search_gbt.best_estimator_
+
+if len(tuned_models) >= 2:
+    voting_clf = VotingClassifier(
+        estimators=[(name.split()[0].lower(), model) for name, model in tuned_models.items()],
+        voting='soft'
+    )
+    voting_clf.fit(X_train_full_resampled, y_train_full_resampled)
+    tuned_models['Voting Classifier'] = voting_clf
+
+# 8.选择最佳模型（代码不变）
+cv_tuned_results = {}
+for name, model in tuned_models.items():
+    cv_score = cross_val_score(model, X_train_full_resampled, y_train_full_resampled, cv=5,
+                               scoring='average_precision').mean()
+    cv_tuned_results[name] = cv_score
+
+best_model_name = max(cv_tuned_results, key=lambda x: cv_tuned_results[x])
+best_model = tuned_models[best_model_name]
+print(f"\n最佳模型: {best_model_name}")
+print(f"交叉验证PR-AUC: {cv_tuned_results[best_model_name]:.4f}")
+
+# 9.预测并输出结果（代码不变）
+best_model.fit(X_train_full_resampled, y_train_full_resampled)
+y_test_pred = best_model.predict(X_test_filtered)
+
+result_df = pd.DataFrame({
+    "id": test_df.get('id', test_df.index),
+    "target": y_test_pred
+})
+
+result_df.to_csv(r'C:\Users\Lenovo\Desktop\测试集预测结果6.csv', index=False)
+print("\n测试集预测结果已保存到 '测试集预测结果.csv'")
+print("预测结果分布:", pd.Series(y_test_pred).value_counts())
